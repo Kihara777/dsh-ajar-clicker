@@ -29,6 +29,8 @@ const encode = (s) => encoder.encode(s)
 /** **与 `seam/src/primitives.js` 里的两个常量必须一字不差。** */
 const LABEL_CHAIN = 'ajar-chain'
 const LABEL_MESSAGE = 'ajar-message'
+const LABEL_I2R = 'ajar-initiator-to-responder'
+const LABEL_R2I = 'ajar-responder-to-initiator'
 
 /** 与 Node 那边同一个前缀约定：`[dhLen >> 8, dhLen & 0xff] + dh + kem`。 */
 function encodeSpkiPair(dhSpki, kemSpki) {
@@ -134,6 +136,26 @@ export const browserBackend = Object.freeze({
       ['encrypt', 'decrypt'],
     )
     return [new Uint8Array(chainBits), messageKey]
+  },
+
+  /**
+   * 把链密钥切成两条方向密钥 —— **各自派生，都是 CryptoKey**。
+   *
+   * 不能重用 `mixKey` 的产物：那里返回的是「链密钥 + 一条消息密钥」，
+   * 而这里需要**两条独立的**。Node 那边曾经拿链密钥当消息密钥用也能跑
+   * （都是 32 字节裸密钥），而浏览器里立刻炸 —— 一个被巧合掩盖过的错误。
+   */
+  async split(chainKey) {
+    const ikm = await subtle.importKey('raw', new Uint8Array(0), 'HKDF', false, ['deriveKey'])
+    const base = { name: 'HKDF', hash: 'SHA-256', salt: chainKey }
+    const make = (label) => subtle.deriveKey(
+      { ...base, info: encode(label) },
+      ikm,
+      { name: 'ChaCha20-Poly1305', length: 256 },
+      false,
+      ['encrypt', 'decrypt'],
+    )
+    return [await make(LABEL_I2R), await make(LABEL_R2I)]
   },
 
   /**
