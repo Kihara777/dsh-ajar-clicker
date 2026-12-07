@@ -1,0 +1,10 @@
+{
+  "name": "@kihara777/dsh-ajar-clicker",
+  "version": "0.0.1",
+  "description": "ajar 的 clicker —— 客户端：你手里那个东西",
+  "type": "module",
+  "main": "src/backend-browser.js",
+  "files": ["src", "docs"],
+  "license": "MIT",
+  "scripts": { "test": "node --test \"test/**/*.test.js\"" }
+}
