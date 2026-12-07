@@ -1,0 +1,204 @@
+/**
+ * clicker 的 Service Worker —— **它把整个 dsh 扛在自己身上。**
+ *
+ * ## 它在做什么
+ *
+ * ```
+ * 浏览器要 https://dsh.g41.moe/anything
+ *         ↓ 被这个 worker 截下
+ * 它把请求塞进一条 **pqNoise 加密的通道**
+ *         ↓
+ * 中继只搬密文 → 主机的 hatch → 本机的 dsh
+ * ```
+ *
+ * **中继从头到尾看不到一个 URL、一个字节。** 这是 B 方案的全部意义。
+ *
+ * ## 为什么非得是 Service Worker
+ *
+ * ```
+ * 页面里 patch fetch    只管页面自己的 JS —— iframe / 图片 / 导航都跑出去了
+ * iframe + 改写 URL     脆,而且绝对路径一片一片失效
+ * Service Worker        **拦得住这个 origin 的一切**,包括导航与子资源
+ * ```
+ *
+ * ## 一条绕过自己的路径
+ *
+ * worker 脚本与它的 import **不由 fetch 事件经手**（那是浏览器直接取的），
+ * 所以 `/ajar-sw.js` 与 `/ajar-seam/*` 不会造成递归。
+ */
+// **不要 import '/ajar-seam/index.js'** —— 那是 Node 的入口，
+// 它导出 `nodeBackend`，而那个模块 import 'node:crypto'。
+// 浏览器里整条 import 链会失败，而症状只是「worker 装不上」。
+// 所以只拿这里真的用得上的几个模块。
+import { Handshake } from '/ajar-seam/handshake.js'
+import { RecordLayer } from '/ajar-seam/frame.js'
+import { ChunkReader, encodeChunk, iterateWebReadable } from '/ajar-seam/stream.js'
+// **导出名是 decode，不是 decodeMessage** —— 名字对不上是链接失败，
+// 而 Chrome 只报「脚本求值失败」，一个字都不提是哪个名字。实测踩过。
+import { encodeRequest, decode as decodeMessage } from '/ajar-seam/message.js'
+import { encodeHttpRequest, decodeHttpResponse } from '/ajar-seam/http.js'
+import { base64Decode } from '/ajar-seam/bytes.js'
+import { browserBackend } from '/ajar-clicker/backend-browser.js'
+
+/** worker 自己的路径 —— 永远放行，否则它会把自己也拦下来。 */
+// **这些路径永远放行** —— 否则 worker 会把自己、以及诊断回话也塞进隧道，
+// 而那条隧道恰好可能正是不通的那个（那就再也查不到原因了）。
+const SELF_PATHS = ['/ajar-public/', '/ajar-report']
+
+const config = new URL(self.location.href).searchParams
+const LODGE = config.get('lodge')
+const HOST_PUBLIC = config.get('host')
+/**
+ * 中继证书的指纹（base64 sha-256）。
+ *
+ * **只有自签证书才需要它。** 如果中继用的是真证书（比如 `dsh.g41.moe`），
+ * 这一项可以不传 —— 那时浏览器的正常校验就够了，而正常校验更好。
+ */
+const CERT_HASH = config.get('cert')
+
+/** 一条已建立的通道。**整个 origin 共用一条** —— 那也是一条连接的全部意义。 */
+let channel = null
+let opening = null
+
+async function openChannel() {
+  const options = {}
+  if (CERT_HASH !== null) {
+    // **自签证书的情况**：只认这一个指纹，别的一概不认
+    const raw = atob(CERT_HASH)
+    const hash = new Uint8Array(raw.length)
+    for (let i = 0; i < raw.length; i++) hash[i] = raw.charCodeAt(i)
+    options.serverCertificateHashes = [{ algorithm: 'sha-256', value: hash }]
+  }
+  const wt = new WebTransport(`${LODGE}/ajar`, options)
+  await wt.ready
+  const stream = await wt.createBidirectionalStream()
+  const reader = new ChunkReader(iterateWebReadable(stream.readable))
+  const writer = stream.writable.getWriter()
+
+  const hs = await new Handshake({
+    role: 'initiator',
+    backend: browserBackend,
+    remoteStatic: await browserBackend.decodePublic(base64Decode(HOST_PUBLIC)),
+  }).init()
+
+  await writer.write(encodeChunk(await hs.write(new Uint8Array(0))))
+  const second = await reader.readChunk()
+  if (second === null) throw new Error('HANDSHAKE_TRUNCATED')
+  await hs.read(second)
+
+  return {
+    wt,
+    reader,
+    writer,
+    layer: new RecordLayer({
+      send: hs.transport().send,
+      receive: hs.transport().receive,
+      handshakeHash: hs.handshakeHash,
+      backend: browserBackend,
+    }),
+    nextId: 1,
+    pending: new Map(),
+    pump: null,
+  }
+}
+
+/** **一条通道、多个并发请求** —— 靠 id 对上。 */
+function startPump(c) {
+  if (c.pump !== null) return
+  c.pump = (async () => {
+    try {
+      for (;;) {
+        const chunk = await c.reader.readChunk()
+        if (chunk === null) break
+        const msg = decodeMessage(await c.layer.open(chunk))
+        const slot = c.pending.get(msg.id)
+        if (slot !== undefined) {
+          c.pending.delete(msg.id)
+          slot.resolve(msg)
+        }
+      }
+    } catch {
+      // 通道断了：把所有等着的都叫醒，**不要让它们挂到超时**
+      for (const [, slot] of c.pending) slot.reject(new Error('CHANNEL_CLOSED'))
+      c.pending.clear()
+    } finally {
+      c.pump = null
+      channel = null
+    }
+  })()
+}
+
+async function ensureChannel() {
+  if (channel !== null) return channel
+  if (opening !== null) return await opening
+  opening = (async () => {
+    try {
+      const c = await openChannel()
+      channel = c
+      startPump(c)
+      return c
+    } finally {
+      opening = null
+    }
+  })()
+  return await opening
+}
+
+/** 一条请求走一趟。 */
+async function roundTrip(request) {
+  const c = await ensureChannel()
+  const id = c.nextId++
+  const body = request.body === undefined ? new Uint8Array(0) : new Uint8Array(await request.body)
+  const headers = {}
+  for (const [k, v] of request.headers) headers[k] = v
+  const wire = encodeRequest({
+    id,
+    op: 'http',
+    body: encodeHttpRequest({ method: request.method, path: request.path, headers, body }),
+  })
+  const answered = new Promise((resolve, reject) => c.pending.set(id, { resolve, reject }))
+  await c.writer.write(encodeChunk(await c.layer.seal(wire)))
+  const msg = await answered
+  if (msg.ok !== true) throw new Error(msg.code ?? 'REQUEST_FAILED')
+  return decodeHttpResponse(msg.body)
+}
+
+self.addEventListener('install', () => self.skipWaiting())
+self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()))
+
+self.addEventListener('fetch', (event) => {
+  const url = new URL(event.request.url)
+  // **只管自己这个 origin** —— 别人的请求不归我们搬
+  if (url.origin !== self.location.origin) return
+  if (SELF_PATHS.some((p) => url.pathname.startsWith(p))) return
+  if (url.pathname.startsWith('/ajar-seam/') || url.pathname.startsWith('/ajar-clicker/')) return
+
+  event.respondWith((async () => {
+    try {
+      const res = await roundTrip({
+        method: event.request.method,
+        // **path 原样** —— 带 query。改写会让 dsh 里的绝对路径一片失效
+        path: url.pathname + url.search,
+        headers: event.request.headers,
+        body: event.request.method === 'GET' || event.request.method === 'HEAD'
+          ? undefined
+          : event.request.body,
+      })
+      // **逐跳头不能带回去** —— 浏览器会因为 transfer-encoding 之类拒收
+      const headers = new Headers()
+      for (const [k, v] of Object.entries(res.headers)) {
+        const lower = k.toLowerCase()
+        if (lower === 'transfer-encoding' || lower === 'connection' || lower === 'keep-alive') continue
+        try { headers.set(k, v) } catch { /* 非法头值：跳过，不因一个头丢掉整个响应 */ }
+      }
+      return new Response(res.body, { status: res.status, headers })
+    } catch (e) {
+      // **失败要说清是通道的问题** —— 而不是伪装成一个 404
+      try { await fetch('/ajar-report', { method: 'POST', body: 'sw 通道失败: ' + e.message }) } catch {}
+      return new Response(`ajar: 通道没通 —— ${e.message}`, {
+        status: 502,
+        headers: { 'content-type': 'text/plain; charset=utf-8' },
+      })
+    }
+  })())
+})

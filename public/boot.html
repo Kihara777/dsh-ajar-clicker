@@ -1,0 +1,66 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ajar</title>
+<style>
+ body{font:16px/1.7 system-ui,sans-serif;max-width:30rem;margin:4rem auto;padding:0 1.25rem;background:#111;color:#eee}
+ pre{background:#000;padding:1rem;border-radius:.5rem;white-space:pre-wrap;min-height:3rem}
+ .bad{color:#f66}
+</style>
+<h1>ajar</h1>
+<p>正在装上那扇门…</p>
+<pre id="out">准备中</pre>
+<script type="module">
+const out = document.getElementById('out')
+const log = (s) => { out.textContent += s + '\n' }
+
+// 配置由服务端写在 URL 的 query 上（`?lodge=…&host=…`），
+// 因为它**不是秘密**：主机公钥本来就该由绑定带来，lodge 地址本来就是公开的。
+const cfg = new URL(location.href).searchParams
+const params = new URLSearchParams({ lodge: cfg.get('lodge'), host: cfg.get('host') })
+// 自签证书的指纹是可选的：真证书时不需要它
+if (cfg.get('cert') !== null) params.set('cert', cfg.get('cert'))
+
+const report = async (line) => {
+  try { await fetch('/ajar-report', { method: 'POST', body: String(line) }) } catch {}
+}
+window.addEventListener('error', (e) => { report('boot error: ' + e.message) })
+window.addEventListener('unhandledrejection', (e) => { report('boot rejection: ' + (e.reason && e.reason.message || e.reason)) })
+
+// **逐个模块 import 一遍，并把失败的那一个报回来。**
+// worker 的「脚本求值失败」不会说是哪一个模块，而从外面又看不到它的控制台 ——
+// 所以让页面替它问一次。
+for (const m of [
+  '/ajar-seam/bytes.js', '/ajar-seam/replay.js', '/ajar-seam/stream.js',
+  '/ajar-seam/frame.js', '/ajar-seam/message.js', '/ajar-seam/http.js',
+  '/ajar-seam/handshake.js', '/ajar-clicker/backend-browser.js',
+]) {
+  try { await import(m); await report('import ok ' + m) }
+  catch (e) { await report('import FAIL ' + m + ' → ' + (e && e.message ? e.message : e)) }
+}
+
+try {
+  // **worker 的脚本与它的 import 不经 fetch 事件** —— 所以不会递归
+  const reg = await navigator.serviceWorker.register('/ajar-public/sw.js?' + params, { scope: '/', type: 'module' })
+  await navigator.serviceWorker.ready
+  log('已装上。正在开门…')
+  await report('boot: registered, controller=' + (navigator.serviceWorker.controller !== null))
+  // **自己探一次** —— 这一句能看出 worker 到底回了什么。
+  // 从外面读不到浏览器的响应体，而「502 带原因」和「什么也没发生」是两回事。
+  try {
+    const probe = await fetch('/')
+    await report('probe / → ' + probe.status + ' ' + (await probe.text()).slice(0, 120))
+  } catch (e) {
+    await report('probe / 抛了: ' + (e && e.message ? e.message : e))
+  }
+  // **换一次页面**，让新装上的 worker 接管这次导航
+  if (navigator.serviceWorker.controller === null) {
+    location.replace('/')
+  } else {
+    location.replace('/')
+  }
+} catch (e) {
+  log('装不上：' + (e && e.message ? e.message : String(e)))
+  await report('boot 装不上: ' + (e && e.message ? e.message : String(e)))
+}
+</script>
