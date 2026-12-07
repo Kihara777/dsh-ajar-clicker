@@ -1,0 +1,33 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>ajar · sse 探针</title>
+<pre id="out">…</pre>
+<script type="module">
+// **只给判据用的一页** —— 它订阅 SSE，把每一块 POST 回 lodge。
+// 从外面读不到浏览器的流，所以必须让浏览器自己说。
+const out = document.getElementById('out')
+const report = async (s) => {
+  try { await fetch('/ajar-report', { method: 'POST', body: String(s) }) } catch {}
+}
+const cfg = new URL(location.href).searchParams
+const params = new URLSearchParams({ lodge: cfg.get('lodge'), host: cfg.get('host') })
+if (cfg.get('cert') !== null) params.set('cert', cfg.get('cert'))
+
+try {
+  await navigator.serviceWorker.register('/ajar-public/sw.js?' + params, { scope: '/', type: 'module' })
+  await navigator.serviceWorker.ready
+  await report('sse-boot: worker 已接管')
+
+  const res = await fetch('/api/events', { headers: { accept: 'text/event-stream' } })
+  await report('sse-boot: 状态 ' + res.status)
+  const reader = res.body.getReader()
+  const dec = new TextDecoder()
+  for (;;) {
+    const { value, done } = await reader.read()
+    if (done) { await report('sse-boot: 流结束'); break }
+    await report('sse-boot: 块 ' + JSON.stringify(dec.decode(value)))
+  }
+} catch (e) {
+  await report('sse-boot 抛了: ' + (e && e.message ? e.message : e))
+}
+</script>

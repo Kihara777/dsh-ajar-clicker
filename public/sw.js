@@ -113,13 +113,14 @@ function startPump(c) {
         const msg = decodeMessage(await c.layer.open(chunk))
         const slot = c.pending.get(msg.id)
         if (slot !== undefined) {
-          c.pending.delete(msg.id)
-          slot.resolve(msg)
+          slot.push(msg)
+          // **没写 more 就是最后一块** —— 到这里这个 id 才算完
+          if (msg.more !== true) { c.pending.delete(msg.id); slot.close() }
         }
       }
     } catch {
       // 通道断了：把所有等着的都叫醒，**不要让它们挂到超时**
-      for (const [, slot] of c.pending) slot.reject(new Error('CHANNEL_CLOSED'))
+      for (const [, slot] of c.pending) slot.close()
       c.pending.clear()
     } finally {
       c.pump = null
@@ -144,7 +145,14 @@ async function ensureChannel() {
   return await opening
 }
 
-/** 一条请求走一趟。 */
+/**
+ * 一条请求走一趟 —— **而回应可能是很多块。**
+ *
+ * 正常的页面是一次头 + 一块数据 + 一块"完了"；
+ * 而 SSE 会在中间一直挂着，直到上游自己结束。
+ *
+ * 所以这里返回的是一个 `ReadableStream`，不是 `{status, headers, body}`。
+ */
 async function roundTrip(request) {
   const c = await ensureChannel()
   const id = c.nextId++
@@ -156,11 +164,50 @@ async function roundTrip(request) {
     op: 'http',
     body: encodeHttpRequest({ method: request.method, path: request.path, headers, body }),
   })
-  const answered = new Promise((resolve, reject) => c.pending.set(id, { resolve, reject }))
+
+  // **同一个 id 会来很多次** —— 所以槽位是一组回调，不是一个 resolve
+  const queue = []
+  let wake = null
+  let ended = false
+  let failure = null
+  const notify = () => { if (wake !== null) { const w = wake; wake = null; w() } }
+  c.pending.set(id, {
+    push: (msg) => {
+      if (msg.ok !== true) { failure = new Error(msg.code ?? 'REQUEST_FAILED'); ended = true }
+      else queue.push(msg)
+      notify()
+    },
+    close: () => { ended = true; notify() },
+  })
+
   await c.writer.write(encodeChunk(await c.layer.seal(wire)))
-  const msg = await answered
-  if (msg.ok !== true) throw new Error(msg.code ?? 'REQUEST_FAILED')
-  return decodeHttpResponse(msg.body)
+
+  // 第一块必须是头 —— 等它到了才建 Response
+  const first = await (async () => {
+    while (queue.length === 0) {
+      if (failure !== null) throw failure
+      if (ended) throw new Error('CHANNEL_CLOSED')
+      await new Promise((r) => { wake = r })
+    }
+    return queue.shift()
+  })()
+  const head = decodeHttpResponse(first.body)
+
+  return {
+    status: head.status,
+    headers: head.headers,
+    body: new ReadableStream({
+      async pull(controller) {
+        for (;;) {
+          if (queue.length > 0) { controller.enqueue(queue.shift().body); return }
+          if (failure !== null) { controller.error(failure); return }
+          if (ended) { controller.close(); return }
+          await new Promise((r) => { wake = r })
+        }
+      },
+      cancel() { c.pending.delete(id) },
+    }),
+  }
 }
 
 self.addEventListener('install', () => self.skipWaiting())
