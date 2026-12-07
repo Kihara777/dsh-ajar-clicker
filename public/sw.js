@@ -56,6 +56,42 @@ const HOST_PUBLIC = config.get('host')
  */
 const CERT_HASH = config.get('cert')
 
+/**
+ * **worker 自己的 cookie 罐。**
+ *
+ * ## 为什么要自己管
+ *
+ * `Set-Cookie` 是**禁止的响应头**：脚本构造的 `Response` 里放不进去。
+ * 所以「把 dsh 的 Set-Cookie 转发给浏览器」这条路根本不通 ——
+ * 实测的症状是**重定向死循环**（浏览器永远拿不到那个会话 cookie）。
+ *
+ * 而这里所有请求都经过这一层，所以罐子放在这里反而更合适：
+ * **cookie 根本不需要进浏览器**，它连存在过的痕迹都没有。
+ *
+ * ```
+ * 回来的 set-cookie   → 存进罐子，从响应里拿掉
+ * 出去的请求          → 从罐子里取，加到 headers
+ * ```
+ */
+const jar = new Map()
+
+function rememberCookies(headers) {
+  const raw = headers['set-cookie']
+  if (raw === undefined) return
+  const list = Array.isArray(raw) ? raw : [raw]
+  for (const line of list) {
+    const first = String(line).split(';')[0]
+    const eq = first.indexOf('=')
+    if (eq <= 0) continue
+    jar.set(first.slice(0, eq).trim(), first.slice(eq + 1).trim())
+  }
+}
+
+function cookieHeader() {
+  if (jar.size === 0) return null
+  return [...jar].map(([k, v]) => `${k}=${v}`).join('; ')
+}
+
 /** 一条已建立的通道。**整个 origin 共用一条** —— 那也是一条连接的全部意义。 */
 let channel = null
 let opening = null
@@ -159,6 +195,10 @@ async function roundTrip(request) {
   const body = request.body === undefined ? new Uint8Array(0) : new Uint8Array(await request.body)
   const headers = {}
   for (const [k, v] of request.headers) headers[k] = v
+  // **cookie 从罐子里取** —— 浏览器那份可能压根没有（见上面那段）
+  delete headers.cookie
+  const cookie = cookieHeader()
+  if (cookie !== null) headers.cookie = cookie
   const wire = encodeRequest({
     id,
     op: 'http',
@@ -192,6 +232,8 @@ async function roundTrip(request) {
     return queue.shift()
   })()
   const head = decodeHttpResponse(first.body)
+  // 回来的 cookie 存进罐子 —— 它不进浏览器
+  rememberCookies(head.headers)
 
   return {
     status: head.status,
@@ -236,6 +278,8 @@ self.addEventListener('fetch', (event) => {
       for (const [k, v] of Object.entries(res.headers)) {
         const lower = k.toLowerCase()
         if (lower === 'transfer-encoding' || lower === 'connection' || lower === 'keep-alive') continue
+        // **set-cookie 不进浏览器** —— 它已经在罐子里了，而放进 Response 也会被丢掉
+        if (lower === 'set-cookie') continue
         try { headers.set(k, v) } catch { /* 非法头值：跳过，不因一个头丢掉整个响应 */ }
       }
       return new Response(res.body, { status: res.status, headers })

@@ -53,12 +53,10 @@ try {
   } catch (e) {
     await report('probe / 抛了: ' + (e && e.message ? e.message : e))
   }
-  // **换一次页面**，让新装上的 worker 接管这次导航
-  if (navigator.serviceWorker.controller === null) {
-    location.replace('/')
-  } else {
-    location.replace('/')
-  }
+  // **换一次页面**，让新装上的 worker 接管这次导航。
+  // token 要带过去 —— dsh 用它换 cookie，丢在重定向里就再也进不去。
+  const token = cfg.get('token')
+  location.replace('/' + (token === null ? '' : '?token=' + encodeURIComponent(token)))
 } catch (e) {
   log('装不上：' + (e && e.message ? e.message : String(e)))
   await report('boot 装不上: ' + (e && e.message ? e.message : String(e)))
