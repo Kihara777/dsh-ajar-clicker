@@ -36,6 +36,7 @@ import { ChunkReader, encodeChunk, iterateWebReadable } from '/ajar-seam/stream.
 // **导出名是 decode，不是 decodeMessage** —— 名字对不上是链接失败，
 // 而 Chrome 只报「脚本求值失败」，一个字都不提是哪个名字。实测踩过。
 import { encodeRequest, encodeResponse, decode as decodeMessage } from '/ajar-seam/message.js'
+import { encodePairing } from '/ajar-seam/pairing.js'
 import { encodeHttpRequest, decodeHttpResponse } from '/ajar-seam/http.js'
 import { base64Decode } from '/ajar-seam/bytes.js'
 import { browserBackend } from '/ajar-clicker/backend-browser.js'
@@ -97,7 +98,8 @@ function cookieHeader() {
 let channel = null
 let opening = null
 
-async function openChannel() {
+/** 只建通道并握手 —— **不验身份**。绑定用的就是这一条。 */
+async function openRawChannel() {
   const options = {}
   if (CERT_HASH !== null) {
     // **自签证书的情况**：只认这一个指纹，别的一概不认
@@ -123,12 +125,25 @@ async function openChannel() {
   if (second === null) throw new Error('HANDSHAKE_TRUNCATED')
   await hs.read(second)
 
-  const layer = new RecordLayer({
-    send: hs.transport().send,
-    receive: hs.transport().receive,
+  return {
+    wt,
+    reader,
+    writer,
+    layer: new RecordLayer({
+      send: hs.transport().send,
+      receive: hs.transport().receive,
+      handshakeHash: hs.handshakeHash,
+      backend: browserBackend,
+    }),
+    // **通道绑定用的那个哈希** —— 身份签名要把它签进去
     handshakeHash: hs.handshakeHash,
-    backend: browserBackend,
-  })
+  }
+}
+
+/** 建通道、握手、**然后证明身份**。返回一条能用的通道。 */
+async function openChannel() {
+  const raw = await openRawChannel()
+  const { wt, reader, writer, layer } = raw
 
   // ── **身份：握手之后第一件事** ──────────────────────────────
   // 主机没验过之前不会给任何数据，所以这一步失败就等于连不上。
@@ -140,7 +155,7 @@ async function openChannel() {
     await fetch('/ajar-report', { method: 'POST', body: '客户端公钥 ' + b64 })
   } catch { /* 报不出去不影响连接 */ }
 
-  const proof = await createProof(identity, hs.handshakeHash)
+  const proof = await createProof(identity, raw.handshakeHash)
   await writer.write(encodeChunk(await layer.seal(
     encodeRequest({ id: 0, op: 'auth', body: proof }),
   )))
@@ -155,10 +170,7 @@ async function openChannel() {
   }
 
   return {
-    wt,
-    reader,
-    writer,
-    layer,
+    wt, reader, writer, layer,
     nextId: 1,
     pending: new Map(),
     pump: null,
@@ -285,6 +297,56 @@ async function roundTrip(request) {
       },
       cancel() { c.pending.delete(id) },
     }),
+  }
+}
+
+/**
+ * 页面可以叫 worker 做两件事 —— **它们都需要通道，而通道在这里。**
+ *
+ * ```
+ * pair   用一个码把自己绑上（还没身份的时候唯一的合法动作）
+ * reset  忘掉身份（换一台机器或者重新绑定的时候用）
+ * ```
+ */
+self.addEventListener('message', (event) => {
+  const data = event.data
+  if (data === null || typeof data !== 'object') return
+  const port = event.ports?.[0]
+  const reply = (msg) => { try { port?.postMessage(msg) } catch { /* 页面走了 */ } }
+
+  if (data.type === 'pair') {
+    void (async () => {
+      try {
+        await pairWith(data.code)
+        reply({ ok: true })
+      } catch (e) {
+        reply({ ok: false, message: e && e.message ? e.message : String(e) })
+      }
+    })()
+  }
+})
+
+/**
+ * 用一个码把自己绑上。
+ *
+ * **绑定是一条独立的一次性连接** —— 它不需要（也不该需要）先有身份。
+ * 绑完就断，然后重新连一次，那时名单上就有它了。
+ */
+async function pairWith(code) {
+  const identity = await loadOrCreateIdentity()
+  const c = await openRawChannel()
+  try {
+    await c.writer.write(encodeChunk(await c.layer.seal(
+      encodeRequest({ id: 0, op: 'pair', body: encodePairing({ code, publicKey: identity.publicKeyRaw }) }),
+    )))
+    const chunk = await c.reader.readChunk()
+    if (chunk === null) throw new Error('主机在绑定时断开了')
+    const msg = decodeMessage(await c.layer.open(chunk))
+    if (msg.ok !== true) throw new Error(msg.raw === 'NO_PAIRING_OPEN'
+      ? '主机那边没有开着的绑定 —— 先在本机发一个码'
+      : `绑定失败：${msg.raw ?? msg.code}`)
+  } finally {
+    try { c.wt.close() } catch { /* 已经关了 */ }
   }
 }
 

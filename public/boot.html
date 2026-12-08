@@ -49,7 +49,12 @@ try {
   // 从外面读不到浏览器的响应体，而「502 带原因」和「什么也没发生」是两回事。
   try {
     const probe = await fetch('/')
-    await report('probe / → ' + probe.status + ' ' + (await probe.text()).slice(0, 120))
+    const text = await probe.text()
+    await report('probe / → ' + probe.status + ' ' + text.slice(0, 120))
+    if (probe.status === 502 && text.includes('不认这个客户端')) {
+      // **它还没被绑定。** 这一页现在就变成绑定的那一页。
+      showPairing()
+    }
   } catch (e) {
     await report('probe / 抛了: ' + (e && e.message ? e.message : e))
   }
@@ -60,5 +65,46 @@ try {
 } catch (e) {
   log('装不上：' + (e && e.message ? e.message : String(e)))
   await report('boot 装不上: ' + (e && e.message ? e.message : String(e)))
+}
+/**
+ * 绑定那一页。
+ *
+ * **它是唯一的入口**：没被绑定的客户端除了这一件事之外什么都做不了。
+ * 那个码只有主机本机能发出来 —— 那道门不是密码学，是位置。
+ */
+function showPairing() {
+  const wrap = document.createElement('div')
+  wrap.innerHTML = `
+    <p>这台主机还不认这个客户端。</p>
+    <p>在主机上跑一次 <code>ajar-hatch pair</code>，把那 8 个字符填进来：</p>
+    <p><input id="code" maxlength="8" autocapitalize="characters" autocomplete="off"
+        style="font:20px ui-monospace,monospace;letter-spacing:.25em;text-transform:uppercase;
+               padding:.6rem .8rem;border-radius:.5rem;border:1px solid #444;background:#000;color:#eee;width:12rem"></p>
+    <p><button id="go" style="font:16px system-ui;padding:.5rem 1.2rem;border-radius:.5rem;
+        border:1px solid #555;background:#222;color:#eee;cursor:pointer">绑定</button></p>
+    <pre id="pairout"></pre>`
+  document.body.replaceChildren(wrap)
+  const out = document.getElementById('pairout')
+  const input = document.getElementById('code')
+
+  const go = async () => {
+    const code = input.value.trim().toUpperCase()
+    if (code.length === 0) return
+    out.textContent = '正在绑定…'
+    const channel = new MessageChannel()
+    channel.port1.onmessage = (e) => {
+      if (e.data.ok === true) {
+        out.textContent = '绑好了。正在开门…'
+        location.replace('/')
+      } else {
+        out.textContent = '没绑上：' + e.data.message
+      }
+    }
+    navigator.serviceWorker.controller?.postMessage({ type: 'pair', code }, [channel.port2])
+  }
+
+  document.getElementById('go').addEventListener('click', go)
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') go() })
+  input.focus()
 }
 </script>
