@@ -43,11 +43,7 @@ import { base64Decode } from '/ajar-seam/bytes.js'
 import { browserBackend } from '/ajar-clicker/backend-browser.js'
 import { loadOrCreateIdentity, createProof } from '/ajar-clicker/auth-browser.js'
 import { injectShim } from '/ajar-public/inject.js'
-
-/** worker 自己的路径 —— 永远放行，否则它会把自己也拦下来。 */
-// **这些路径永远放行** —— 否则 worker 会把自己、以及诊断回话也塞进隧道，
-// 而那条隧道恰好可能正是不通的那个（那就再也查不到原因了）。
-const SELF_PATHS = ['/ajar-public/', '/ajar-report']
+import { shouldTunnel } from '/ajar-public/route.js'
 
 const config = new URL(self.location.href).searchParams
 const LODGE = config.get('lodge')
@@ -496,10 +492,10 @@ self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()))
 
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url)
-  // **只管自己这个 origin** —— 别人的请求不归我们搬
-  if (url.origin !== self.location.origin) return
-  if (SELF_PATHS.some((p) => url.pathname.startsWith(p))) return
-  if (url.pathname.startsWith('/ajar-seam/') || url.pathname.startsWith('/ajar-clicker/')) return
+  // **什么会绕过隧道** 是一格判据（route.js）—— 这里只问一句，不在这里重新想一遍。
+  // 原来那三行里有个真的坏写法：`/ajar-report` 没尾斜杠却走 startsWith，
+  // 于是 `/ajar-report-anything` 静默绕过隧道。
+  if (!shouldTunnel(url, self.location.origin)) return
 
   event.respondWith((async () => {
     try {
