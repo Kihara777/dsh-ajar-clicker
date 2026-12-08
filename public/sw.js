@@ -192,11 +192,20 @@ async function ensureChannel() {
 async function roundTrip(request) {
   const c = await ensureChannel()
   const id = c.nextId++
-  const body = request.body === undefined ? new Uint8Array(0) : new Uint8Array(await request.body)
+  // **`await request.body` 是错的。** body 是一个 ReadableStream，
+  // `new Uint8Array(stream)` 得到的是空数组 —— 于是 POST 一个个都成了空体，
+  // dsh 全回 400，而请求看起来"发出去了"（实测踩过）。
+  const body = request.hasBody === true
+    ? new Uint8Array(await request.arrayBuffer())
+    : new Uint8Array(0)
   const headers = {}
   for (const [k, v] of request.headers) headers[k] = v
   // **cookie 从罐子里取** —— 浏览器那份可能压根没有（见上面那段）
   delete headers.cookie
+  // **长度以真实字节为准** —— 浏览器报的那个数可能和我们对不上
+  if (headers['content-length'] !== undefined) {
+    delete headers['content-length']
+  }
   const cookie = cookieHeader()
   if (cookie !== null) headers.cookie = cookie
   const wire = encodeRequest({
@@ -269,9 +278,9 @@ self.addEventListener('fetch', (event) => {
         // **path 原样** —— 带 query。改写会让 dsh 里的绝对路径一片失效
         path: url.pathname + url.search,
         headers: event.request.headers,
-        body: event.request.method === 'GET' || event.request.method === 'HEAD'
-          ? undefined
-          : event.request.body,
+        // **整个 request 传进去读** —— 见 roundTrip 里那段注释
+        arrayBuffer: () => event.request.arrayBuffer(),
+        hasBody: event.request.method !== 'GET' && event.request.method !== 'HEAD',
       })
       // **逐跳头不能带回去** —— 浏览器会因为 transfer-encoding 之类拒收
       const headers = new Headers()
