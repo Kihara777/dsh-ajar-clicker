@@ -50,6 +50,15 @@ const config = new URL(self.location.href).searchParams
 const LODGE = config.get('lodge')
 const HOST_PUBLIC = config.get('host')
 /**
+ * **这条连接要连哪一台。**
+ *
+ * 库按**注册时的 path** 分流会话（客户端连接时的 query 服务端拿不到 —— 见 lodge 的探针），
+ * 所以「连哪一台」只能写进 path：`/api/ajar/connect/<hostId>`。
+ * 没给 `id` 时退回旧的 `/ajar`（单主机兜底）。
+ */
+const HOST_ID = config.get('id') ?? ''
+const WT_PATH = HOST_ID === '' ? '/ajar' : `/api/ajar/connect/${encodeURIComponent(HOST_ID)}`
+/**
  * 中继证书的指纹（base64 sha-256）。
  *
  * **只有自签证书才需要它。** 如果中继用的是真证书（比如 `dsh.g41.moe`），
@@ -93,7 +102,7 @@ async function openRawChannel() {
     for (let i = 0; i < raw.length; i++) hash[i] = raw.charCodeAt(i)
     options.serverCertificateHashes = [{ algorithm: 'sha-256', value: hash }]
   }
-  const wt = new WebTransport(`${LODGE}/ajar`, options)
+  const wt = new WebTransport(`${LODGE}${WT_PATH}`, options)
   await wt.ready
   const stream = await wt.createBidirectionalStream()
   const reader = new ChunkReader(iterateWebReadable(stream.readable))
