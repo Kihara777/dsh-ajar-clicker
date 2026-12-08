@@ -47,21 +47,29 @@ try {
   await report('boot: registered, controller=' + (navigator.serviceWorker.controller !== null))
   // **自己探一次** —— 这一句能看出 worker 到底回了什么。
   // 从外面读不到浏览器的响应体，而「502 带原因」和「什么也没发生」是两回事。
+  let needPairing = false
   try {
     const probe = await fetch('/')
     const text = await probe.text()
     await report('probe / → ' + probe.status + ' ' + text.slice(0, 120))
     if (probe.status === 502 && text.includes('不认这个客户端')) {
       // **它还没被绑定。** 这一页现在就变成绑定的那一页。
+      needPairing = true
       showPairing()
     }
   } catch (e) {
     await report('probe / 抛了: ' + (e && e.message ? e.message : e))
   }
-  // **换一次页面**，让新装上的 worker 接管这次导航。
-  // token 要带过去 —— dsh 用它换 cookie，丢在重定向里就再也进不去。
-  const token = cfg.get('token')
-  location.replace('/' + (token === null ? '' : '?token=' + encodeURIComponent(token)))
+
+  // **要绑定时不许重定向。** 一开始这两件事的顺序是反的：
+  // showPairing() 刚把页面换掉，下一行就 location.replace 离开了 ——
+  // 于是绑定页闪了一下就没了（实测：界面上看不到输入框）。
+  if (!needPairing) {
+    // 换一次页面，让新装上的 worker 接管这次导航。
+    // token 要带过去 —— dsh 用它换 cookie，丢在重定向里就再也进不去。
+    const token = cfg.get('token')
+    location.replace('/' + (token === null ? '' : '?token=' + encodeURIComponent(token)))
+  }
 } catch (e) {
   log('装不上：' + (e && e.message ? e.message : String(e)))
   await report('boot 装不上: ' + (e && e.message ? e.message : String(e)))
