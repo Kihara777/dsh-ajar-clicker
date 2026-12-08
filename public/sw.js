@@ -42,6 +42,7 @@ import { encodeHttpRequest, decodeHttpResponse } from '/ajar-seam/http.js'
 import { base64Decode } from '/ajar-seam/bytes.js'
 import { browserBackend } from '/ajar-clicker/backend-browser.js'
 import { loadOrCreateIdentity, createProof } from '/ajar-clicker/auth-browser.js'
+import { injectShim } from '/ajar-public/inject.js'
 
 /** worker 自己的路径 —— 永远放行，否则它会把自己也拦下来。 */
 // **这些路径永远放行** —— 否则 worker 会把自己、以及诊断回话也塞进隧道，
@@ -528,11 +529,9 @@ self.addEventListener('fetch', (event) => {
       if (isHtml) {
         const buf = await new Response(res.body).arrayBuffer()
         const html = new TextDecoder().decode(buf)
-        // **必须是最前面**：dsh 的脚本一旦执行，就已经拿到真的 WebSocket 了
-        const tag = '<script src="/ajar-public/ws-shim.js"></script>'
-        const patched = /<head[^>]*>/i.test(html)
-          ? html.replace(/<head[^>]*>/i, (m) => m + tag)
-          : tag + html
+        // **必须是最前面**：dsh 的脚本一旦执行，就已经拿到真的 WebSocket 了。
+        // 这一步抽在 inject.js 里，判据在 test/inject.test.js —— 纯字符串，不需要浏览器。
+        const patched = injectShim(html)
         headers.delete('content-length')
         return new Response(patched, { status: res.status, headers })
       }
