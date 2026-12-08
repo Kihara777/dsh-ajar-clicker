@@ -35,10 +35,11 @@ import { RecordLayer } from '/ajar-seam/frame.js'
 import { ChunkReader, encodeChunk, iterateWebReadable } from '/ajar-seam/stream.js'
 // **导出名是 decode，不是 decodeMessage** —— 名字对不上是链接失败，
 // 而 Chrome 只报「脚本求值失败」，一个字都不提是哪个名字。实测踩过。
-import { encodeRequest, decode as decodeMessage } from '/ajar-seam/message.js'
+import { encodeRequest, encodeResponse, decode as decodeMessage } from '/ajar-seam/message.js'
 import { encodeHttpRequest, decodeHttpResponse } from '/ajar-seam/http.js'
 import { base64Decode } from '/ajar-seam/bytes.js'
 import { browserBackend } from '/ajar-clicker/backend-browser.js'
+import { loadOrCreateIdentity, createProof } from '/ajar-clicker/auth-browser.js'
 
 /** worker 自己的路径 —— 永远放行，否则它会把自己也拦下来。 */
 // **这些路径永远放行** —— 否则 worker 会把自己、以及诊断回话也塞进隧道，
@@ -122,16 +123,42 @@ async function openChannel() {
   if (second === null) throw new Error('HANDSHAKE_TRUNCATED')
   await hs.read(second)
 
+  const layer = new RecordLayer({
+    send: hs.transport().send,
+    receive: hs.transport().receive,
+    handshakeHash: hs.handshakeHash,
+    backend: browserBackend,
+  })
+
+  // ── **身份：握手之后第一件事** ──────────────────────────────
+  // 主机没验过之前不会给任何数据，所以这一步失败就等于连不上。
+  const identity = await loadOrCreateIdentity()
+  // **把这个客户端的公钥报出来** —— 它是"绑定"需要的那一半。
+  // 在真正的绑定流程做出来之前，这一步是手抄的，所以这里明说是一次性动作。
+  try {
+    const b64 = btoa(String.fromCharCode(...identity.publicKeyRaw))
+    await fetch('/ajar-report', { method: 'POST', body: '客户端公钥 ' + b64 })
+  } catch { /* 报不出去不影响连接 */ }
+
+  const proof = await createProof(identity, hs.handshakeHash)
+  await writer.write(encodeChunk(await layer.seal(
+    encodeRequest({ id: 0, op: 'auth', body: proof }),
+  )))
+  const authReplyChunk = await reader.readChunk()
+  if (authReplyChunk === null) throw new Error('主机在验身份之前就断开了')
+  const authReply = decodeMessage(await layer.open(authReplyChunk))
+  if (authReply.ok !== true) {
+    // **说清是被拒还是没报备** —— 这两件事对用户的意义完全不同
+    throw new Error(authReply.raw === 'UNKNOWN_CLIENT'
+      ? '这台主机不认这个客户端 —— 先做一次绑定'
+      : `身份没通过：${authReply.raw ?? authReply.code}`)
+  }
+
   return {
     wt,
     reader,
     writer,
-    layer: new RecordLayer({
-      send: hs.transport().send,
-      receive: hs.transport().receive,
-      handshakeHash: hs.handshakeHash,
-      backend: browserBackend,
-    }),
+    layer,
     nextId: 1,
     pending: new Map(),
     pump: null,
