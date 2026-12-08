@@ -37,6 +37,7 @@ import { ChunkReader, encodeChunk, iterateWebReadable } from '/ajar-seam/stream.
 // 而 Chrome 只报「脚本求值失败」，一个字都不提是哪个名字。实测踩过。
 import { encodeRequest, encodeResponse, decode as decodeMessage } from '/ajar-seam/message.js'
 import { encodePairing } from '/ajar-seam/pairing.js'
+import { encodeWsOpen, encodeWsFrame, encodeWsClose, decodeWsFrame } from '/ajar-seam/ws.js'
 import { encodeHttpRequest, decodeHttpResponse } from '/ajar-seam/http.js'
 import { base64Decode } from '/ajar-seam/bytes.js'
 import { browserBackend } from '/ajar-clicker/backend-browser.js'
@@ -311,8 +312,34 @@ async function roundTrip(request) {
 self.addEventListener('message', (event) => {
   const data = event.data
   if (data === null || typeof data !== 'object') return
-  const port = event.ports?.[0]
-  const reply = (msg) => { try { port?.postMessage(msg) } catch { /* 页面走了 */ } }
+  // **回话要走 client，不是 port。** 帧可能在那条 MessageChannel 早就关闭之后
+  // 才到（一条 ws 活很久），所以每一条都要能自己找到发起的那个页面。
+  const page = event.source ?? null
+  const port = {
+    postMessage: (msg) => { try { page?.postMessage(msg) } catch { /* 页面走了 */ } },
+  }
+  void event.ports
+  const reply = (msg) => { try { port.postMessage(msg) } catch { /* 页面走了 */ } }
+
+  if (data.type === 'ws-open') {
+    void (async () => {
+      try {
+        await openWs(data.id, data.url, port)
+        reply({ ws: data.id, type: 'open' })
+      } catch (e) {
+        reply({ ws: data.id, type: 'close', code: 1006, reason: e.message })
+      }
+    })()
+    return
+  }
+  if (data.type === 'ws-send') {
+    void sendWs(data.id, data.kind, data.data).catch(() => { /* 关了就算了 */ })
+    return
+  }
+  if (data.type === 'ws-close') {
+    void closeWs(data.id).catch(() => {})
+    return
+  }
 
   if (data.type === 'pair') {
     void (async () => {
@@ -325,6 +352,106 @@ self.addEventListener('message', (event) => {
     })()
   }
 })
+
+/**
+ * 页面里换掉的 `window.WebSocket` 从这里走。
+ *
+ * ```
+ * 页面 shim  --postMessage-->  这个 worker  --通道-->  hatch  --真的 ws--> 本机
+ * ```
+ *
+ * **每条 ws 占一个通道 id**：开的时候那条 `ws-open` 会一直流回来（more:true），
+ * 而 `ws-send` / `ws-close` 是另外两条短请求。
+ */
+const wsSockets = new Map()
+
+async function openWs(pageId, url, port) {
+  const c = await ensureChannel()
+  const id = c.nextId++
+  const wire = encodeRequest({ id, op: 'ws-open', body: encodeWsOpen({ url }) })
+  const queue = []
+  let wake = null
+  let ended = false
+  let failure = null
+  const notify = () => { if (wake !== null) { const w = wake; wake = null; w() } }
+
+  c.pending.set(id, {
+    push: (msg) => {
+      if (msg.ok !== true) { failure = new Error(msg.raw ?? msg.code ?? 'WS_FAILED'); ended = true }
+      else queue.push(msg)
+      notify()
+    },
+    close: () => { ended = true; notify() },
+  })
+  await c.writer.write(encodeChunk(await c.layer.seal(wire)))
+
+  // 第一块：主机给的 socket id
+  const first = await (async () => {
+    for (;;) {
+      if (queue.length > 0) return queue.shift()
+      if (failure !== null) throw failure
+      if (ended) throw new Error('WS_CLOSED')
+      await new Promise((r) => { wake = r })
+    }
+  })()
+  const head = decodeWsFrame(first.body)
+  wsSockets.set(pageId, { socketId: head.socket, channel: c })
+
+  // 然后把帧一条条推回页面
+  void (async () => {
+    for (;;) {
+      if (queue.length > 0) {
+        const msg = queue.shift()
+        const frame = decodeWsFrame(msg.body)
+        if (frame.data.length > 0) {
+          port?.postMessage({
+            ws: pageId, type: 'message', kind: frame.kind,
+            data: frame.kind === 'text'
+              ? new TextDecoder().decode(frame.data)
+              : btoa(String.fromCharCode(...frame.data)),
+          })
+        }
+        continue
+      }
+      if (failure !== null) { port?.postMessage({ ws: pageId, type: 'close', code: 1006, reason: failure.message }); break }
+      if (ended) { port?.postMessage({ ws: pageId, type: 'close', code: 1000 }); break }
+      await new Promise((r) => { wake = r })
+    }
+    wsSockets.delete(pageId)
+    c.pending.delete(id)
+  })()
+
+  return head.socket
+}
+
+async function sendWs(pageId, kind, data) {
+  const entry = wsSockets.get(pageId)
+  if (entry === undefined) throw new Error('NO_SUCH_WS')
+  const payload = kind === 'text'
+    ? new TextEncoder().encode(data)
+    : Uint8Array.from(atob(data), (c) => c.charCodeAt(0))
+  const id = entry.channel.nextId++
+  const answered = new Promise((resolve, reject) => {
+    entry.channel.pending.set(id, {
+      push: (msg) => (msg.ok === true ? resolve() : reject(new Error(msg.raw ?? 'WS_SEND_FAILED'))),
+      close: () => reject(new Error('WS_CLOSED')),
+    })
+  })
+  await entry.channel.writer.write(encodeChunk(await entry.channel.layer.seal(
+    encodeRequest({ id, op: 'ws-send', body: encodeWsFrame({ socket: entry.socketId, kind, data: payload }) }),
+  )))
+  await answered
+}
+
+async function closeWs(pageId) {
+  const entry = wsSockets.get(pageId)
+  if (entry === undefined) return
+  wsSockets.delete(pageId)
+  const id = entry.channel.nextId++
+  await entry.channel.writer.write(encodeChunk(await entry.channel.layer.seal(
+    encodeRequest({ id, op: 'ws-close', body: encodeWsClose({ socket: entry.socketId }) }),
+  )))
+}
 
 /**
  * 用一个码把自己绑上。
@@ -380,6 +507,23 @@ self.addEventListener('fetch', (event) => {
         if (lower === 'set-cookie') continue
         try { headers.set(k, v) } catch { /* 非法头值：跳过，不因一个头丢掉整个响应 */ }
       }
+      // **HTML 要改写**：在 <head> 最前面插 ws-shim。
+      // Service Worker 拦不到 WebSocket，但**它能改 HTML** —— 而那已经够了。
+      const type = (res.headers['content-type'] ?? '')
+      const isHtml = String(type).includes('text/html')
+
+      if (isHtml) {
+        const buf = await new Response(res.body).arrayBuffer()
+        const html = new TextDecoder().decode(buf)
+        // **必须是最前面**：dsh 的脚本一旦执行，就已经拿到真的 WebSocket 了
+        const tag = '<script src="/ajar-public/ws-shim.js"></script>'
+        const patched = /<head[^>]*>/i.test(html)
+          ? html.replace(/<head[^>]*>/i, (m) => m + tag)
+          : tag + html
+        headers.delete('content-length')
+        return new Response(patched, { status: res.status, headers })
+      }
+
       return new Response(res.body, { status: res.status, headers })
     } catch (e) {
       // **失败要说清是通道的问题** —— 而不是伪装成一个 404
