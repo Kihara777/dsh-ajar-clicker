@@ -44,6 +44,7 @@ import { browserBackend } from '/ajar-clicker/backend-browser.js'
 import { loadOrCreateIdentity, createProof } from '/ajar-clicker/auth-browser.js'
 import { injectShim } from '/ajar-public/inject.js'
 import { shouldTunnel } from '/ajar-public/route.js'
+import { createCookieJar } from '/ajar-public/cookie-jar.js'
 
 const config = new URL(self.location.href).searchParams
 const LODGE = config.get('lodge')
@@ -73,24 +74,10 @@ const CERT_HASH = config.get('cert')
  * 出去的请求          → 从罐子里取，加到 headers
  * ```
  */
-const jar = new Map()
-
-function rememberCookies(headers) {
-  const raw = headers['set-cookie']
-  if (raw === undefined) return
-  const list = Array.isArray(raw) ? raw : [raw]
-  for (const line of list) {
-    const first = String(line).split(';')[0]
-    const eq = first.indexOf('=')
-    if (eq <= 0) continue
-    jar.set(first.slice(0, eq).trim(), first.slice(eq + 1).trim())
-  }
-}
-
-function cookieHeader() {
-  if (jar.size === 0) return null
-  return [...jar].map(([k, v]) => `${k}=${v}`).join('; ')
-}
+// **罐子抽在 cookie-jar.js 里**，判据在 test/cookie-jar.test.js。
+// 它管着登录态：Set-Cookie 不能交给浏览器（那是禁止的响应头），只能由 worker 自己拿。
+// 原来这里只有一张裸 Map —— `Max-Age=0` 只会把值置空，而浏览器是删掉那一条。
+const jar = createCookieJar()
 
 /** 一条已建立的通道。**整个 origin 共用一条** —— 那也是一条连接的全部意义。 */
 let channel = null
@@ -243,7 +230,7 @@ async function roundTrip(request) {
   if (headers['content-length'] !== undefined) {
     delete headers['content-length']
   }
-  const cookie = cookieHeader()
+  const cookie = jar.header()
   if (cookie !== null) headers.cookie = cookie
   const wire = encodeRequest({
     id,
@@ -279,7 +266,7 @@ async function roundTrip(request) {
   })()
   const head = decodeHttpResponse(first.body)
   // 回来的 cookie 存进罐子 —— 它不进浏览器
-  rememberCookies(head.headers)
+  jar.remember(head.headers['set-cookie'])
 
   return {
     status: head.status,
