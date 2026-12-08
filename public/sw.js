@@ -312,13 +312,26 @@ async function roundTrip(request) {
 self.addEventListener('message', (event) => {
   const data = event.data
   if (data === null || typeof data !== 'object') return
-  // **回话要走 client，不是 port。** 帧可能在那条 MessageChannel 早就关闭之后
-  // 才到（一条 ws 活很久），所以每一条都要能自己找到发起的那个页面。
+  // **两条回话的路都要留着。**
+  //
+  // ```
+  // 页面给了 MessagePort   → 用它（绑定页就是这样，它拿得到即时回话）
+  // 页面没给               → 用 event.source（ws 的帧可能在很久之后才到，
+  //                          那时 port 早就关了，而 source 还在）
+  // ```
+  //
+  // 一开始我只留了 source 那条，于是绑定页的回话（它发的是 port）丢了 ——
+  // 页面上看着像"按了没反应"（实测）。
   const page = event.source ?? null
+  const givenPort = event.ports?.[0] ?? null
   const port = {
-    postMessage: (msg) => { try { page?.postMessage(msg) } catch { /* 页面走了 */ } },
+    postMessage: (msg) => {
+      try {
+        if (givenPort !== null) givenPort.postMessage(msg)
+        else page?.postMessage(msg)
+      } catch { /* 页面走了 */ }
+    },
   }
-  void event.ports
   const reply = (msg) => { try { port.postMessage(msg) } catch { /* 页面走了 */ } }
 
   if (data.type === 'ws-open') {
