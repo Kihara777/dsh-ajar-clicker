@@ -5,6 +5,6 @@
   "type": "module",
   "main": "src/backend-browser.js",
   "files": ["src", "docs"],
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "scripts": { "test": "node --test \"test/**/*.test.js\"" }
 }
