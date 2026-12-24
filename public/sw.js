@@ -136,7 +136,11 @@ async function openRawChannelOnce() {
 
   await writer.write(encodeChunk(await hs.write(new Uint8Array(0))))
   const second = await reader.readChunk()
-  if (second === null) throw new Error('HANDSHAKE_TRUNCATED')
+  if (second === null) {
+    // 诊断：哪一次、等了多久 —— 4 次重试里每次的结局都要能看见
+    try { await fetch('/ajar-report', { method: 'POST', body: 'openRawChannel: second === null (HANDSHAKE_TRUNCATED)' }) } catch {}
+    throw new Error('HANDSHAKE_TRUNCATED')
+  }
   await hs.read(second)
 
   return {
