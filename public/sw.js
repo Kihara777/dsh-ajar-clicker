@@ -517,6 +517,13 @@ self.addEventListener('fetch', (event) => {
   // 于是 `/ajar-report-anything` 静默绕过隧道。
   if (!shouldTunnel(url, self.location.origin)) return
 
+  // **诊断**：看每次走隧道的请求有没有到 SW（mode + path）——
+  // 2026-12-25：绑定成功 + 身份通过之后 `/` 一直没到，需要先分清是
+  // 「导航请求没被 SW 接住」还是「接住了但 roundTrip 卡住」。
+  try {
+    fetch('/ajar-report', { method: 'POST', body: 'sw fetch: ' + event.request.mode + ' ' + url.pathname })
+  } catch { /* 报不出去不影响 */ }
+
   event.respondWith((async () => {
     try {
       const res = await roundTrip({
