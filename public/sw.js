@@ -92,8 +92,28 @@ const jar = createCookieJar()
 let channel = null
 let opening = null
 
-/** 只建通道并握手 —— **不验身份**。绑定用的就是这一条。 */
+/**
+ * 只建通道并握手 —— **不验身份**。绑定用的就是这一条。
+ *
+ * **WebTransport 冷启动那一下会失败**（`Opening handshake failed`）——
+ * 2026-12-24 实测：同一条链上第一次 `wt.ready` 失败，几秒后再连就通了。
+ * 一次失败不该直接变成 502 让用户去碰运气刷新，所以这里等 1 秒重试，
+ * 最多 4 次。
+ */
 async function openRawChannel() {
+  let lastError
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      return await openRawChannelOnce()
+    } catch (e) {
+      lastError = e
+      if (attempt < 3) await new Promise((r) => setTimeout(r, 1000))
+    }
+  }
+  throw lastError
+}
+
+async function openRawChannelOnce() {
   const options = {}
   if (CERT_HASH !== null) {
     // **自签证书的情况**：只认这一个指纹，别的一概不认
