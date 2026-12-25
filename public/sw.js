@@ -247,6 +247,8 @@ async function ensureChannel() {
  * 所以这里返回的是一个 `ReadableStream`，不是 `{status, headers, body}`。
  */
 async function roundTrip(request) {
+  // 诊断：每条需求走 roundTrip 时都报一声（看 `/` 卡在哪）
+  try { fetch('/ajar-report', { method: 'POST', body: 'roundTrip start: ' + request.method + ' ' + request.path }) } catch {}
   const c = await ensureChannel()
   const id = c.nextId++
   // **`await request.body` 是错的。** body 是一个 ReadableStream，
@@ -298,6 +300,8 @@ async function roundTrip(request) {
     return queue.shift()
   })()
   const head = decodeHttpResponse(first.body)
+  // 诊断：头回来了没
+  try { fetch('/ajar-report', { method: 'POST', body: 'roundTrip head: ' + head.status + ' ' + request.path }) } catch {}
   // 回来的 cookie 存进罐子 —— 它不进浏览器
   jar.remember(head.headers['set-cookie'])
 
