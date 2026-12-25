@@ -561,6 +561,8 @@ self.addEventListener('fetch', (event) => {
       if (isHtml) {
         const buf = await new Response(res.body).arrayBuffer()
         const html = new TextDecoder().decode(buf)
+        // **诊断**：HTML 到了多少字节（对照 dsh 直接 curl 的 57243B）
+        try { fetch('/ajar-report', { method: 'POST', body: 'html len: ' + buf.byteLength + ' ' + res.status + ' ' + url.pathname }) } catch {}
         // **必须是最前面**：dsh 的脚本一旦执行，就已经拿到真的 WebSocket 了。
         // 这一步抽在 inject.js 里，判据在 test/inject.test.js —— 纯字符串，不需要浏览器。
         const patched = injectShim(html)
