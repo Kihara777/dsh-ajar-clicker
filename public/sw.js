@@ -187,12 +187,17 @@ async function openChannel() {
       : `身份没通过：${authReply.raw ?? authReply.code}`)
   }
 
-  return {
+  const c = {
     wt, reader, writer, layer,
     nextId: 1,
     pending: new Map(),
     pump: null,
   }
+  // **连接断了要立刻把 channel 清掉** —— 不能等 startPump 的 catch/finally：
+  // 那之间有个空窗，ensureChannel 会返回这条死通道，roundTrip 的 write
+  // 抛 `Connection lost` → 502（2026-12-25 实测）。
+  wt.closed.then(() => { if (channel === c) channel = null }).catch(() => { if (channel === c) channel = null })
+  return c
 }
 
 /** **一条通道、多个并发请求** —— 靠 id 对上。 */
