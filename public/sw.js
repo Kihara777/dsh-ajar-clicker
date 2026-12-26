@@ -107,6 +107,8 @@ async function openRawChannel() {
       return await openRawChannelOnce()
     } catch (e) {
       lastError = e
+      // **诊断**：每一次重试的失败原因都报出去（看 4 次各挂在哪）
+      try { await fetch('/ajar-report', { method: 'POST', body: 'openRawChannel attempt ' + (attempt + 1) + '/4 failed: ' + (e && e.message ? e.message : String(e)) }) } catch {}
       if (attempt < 3) await new Promise((r) => setTimeout(r, 1000))
     }
   }
