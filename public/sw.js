@@ -324,7 +324,11 @@ async function roundTrip(request) {
           await new Promise((r) => { wake = r })
         }
       },
-      cancel() { c.pending.delete(id) },
+      cancel() {
+        // 诊断：谁取消（浏览器取消流时打一条）
+        try { fetch('/ajar-report', { method: 'POST', body: 'roundTrip cancel: ' + request.path }) } catch {}
+        c.pending.delete(id)
+      },
     }),
   }
 }
