@@ -213,7 +213,11 @@ function startPump(c) {
     try {
       for (;;) {
         const chunk = await c.reader.readChunk()
-        if (chunk === null) break
+        if (chunk === null) {
+          // 诊断：流断了（对端关 / idle）时谁先发现
+          try { await fetch('/ajar-report', { method: 'POST', body: 'pump ended: readChunk null' }) } catch {}
+          break
+        }
         const msg = decodeMessage(await c.layer.open(chunk))
         const slot = c.pending.get(msg.id)
         if (slot !== undefined) {
@@ -222,7 +226,9 @@ function startPump(c) {
           if (msg.more !== true) { c.pending.delete(msg.id); slot.close() }
         }
       }
-    } catch {
+    } catch (e) {
+      // 诊断：读/解帧的错是什么
+      try { await fetch('/ajar-report', { method: 'POST', body: 'pump error: ' + (e && e.message ? e.message : String(e)) }) } catch {}
       // 通道断了：把所有等着的都叫醒，**不要让它们挂到超时**
       for (const [, slot] of c.pending) slot.close()
       c.pending.clear()
