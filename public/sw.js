@@ -198,7 +198,11 @@ async function openChannel() {
   // **连接断了要立刻把 channel 清掉** —— 不能等 startPump 的 catch/finally：
   // 那之间有个空窗，ensureChannel 会返回这条死通道，roundTrip 的 write
   // 抛 `Connection lost` → 502（2026-12-25 实测）。
-  wt.closed.then(() => { if (channel === c) channel = null }).catch(() => { if (channel === c) channel = null })
+  // **诊断**：谁关了这条 WT session（closed 的 error/reason）
+  wt.closed.then(
+    () => { if (channel === c) channel = null; try { fetch('/ajar-report', { method: 'POST', body: 'wt.closed: ok' }) } catch {} },
+    (e) => { if (channel === c) channel = null; try { fetch('/ajar-report', { method: 'POST', body: 'wt.closed error: ' + (e && e.message ? e.message : String(e)) }) } catch {} },
+  )
   return c
 }
 
