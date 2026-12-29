@@ -127,7 +127,16 @@ async function openRawChannelOnce() {
   const wt = new WebTransport(`${LODGE}${WT_PATH}`, options)
   await wt.ready
   const stream = await wt.createBidirectionalStream()
-  const reader = new ChunkReader(iterateWebReadable(stream.readable))
+  // 诊断：WebTransport readable 每读到一块都报（看 read() 卡在哪）
+  const countedReadable = (async function* () {
+    let total = 0
+    for await (const v of iterateWebReadable(stream.readable)) {
+      total += v.length
+      try { fetch('/ajar-report', { method: 'POST', body: 'wt read ' + v.length + ' total=' + total }) } catch {}
+      yield v
+    }
+  })()
+  const reader = new ChunkReader(countedReadable)
   const writer = stream.writable.getWriter()
 
   const hs = await new Handshake({
