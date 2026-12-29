@@ -90,6 +90,7 @@ const jar = createCookieJar()
 
 /** 一条已建立的通道。**整个 origin 共用一条** —— 那也是一条连接的全部意义。 */
 let channel = null
+let nextChannelNo = 0
 let opening = null
 
 /**
@@ -116,6 +117,7 @@ async function openRawChannel() {
 }
 
 async function openRawChannelOnce() {
+  const chn = ++nextChannelNo
   const options = {}
   if (CERT_HASH !== null) {
     // **自签证书的情况**：只认这一个指纹，别的一概不认
@@ -132,11 +134,11 @@ async function openRawChannelOnce() {
     let total = 0
     for await (const v of iterateWebReadable(stream.readable)) {
       total += v.length
-      try { fetch('/ajar-report', { method: 'POST', body: 'wt read ' + v.length + ' total=' + total }) } catch {}
+      try { fetch('/ajar-report', { method: 'POST', body: 'ch' + chn + ' wt read ' + v.length + ' total=' + total }) } catch {}
       yield v
     }
   })()
-  const reader = new ChunkReader(countedReadable, (m) => { try { fetch('/ajar-report', { method: 'POST', body: m }) } catch {} })
+  const reader = new ChunkReader(countedReadable, (m) => { try { fetch('/ajar-report', { method: 'POST', body: 'ch' + chn + ' ' + m }) } catch {} })
   const writer = stream.writable.getWriter()
 
   const hs = await new Handshake({
