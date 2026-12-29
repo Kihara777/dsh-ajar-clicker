@@ -132,7 +132,7 @@ async function openRawChannelOnce() {
   // 诊断：WebTransport readable 每读到一块都报（看 read() 卡在哪）
   const countedReadable = (async function* () {
     let total = 0
-    for await (const v of iterateWebReadable(stream.readable)) {
+    for await (const v of iterateWebReadable(stream.readable, (m) => { try { fetch('/ajar-report', { method: 'POST', body: 'ch' + chn + ' ' + m }) } catch {} })) {
       total += v.length
       try { fetch('/ajar-report', { method: 'POST', body: 'ch' + chn + ' wt read ' + v.length + ' total=' + total }) } catch {}
       yield v
