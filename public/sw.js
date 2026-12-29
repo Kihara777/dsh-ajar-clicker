@@ -219,6 +219,7 @@ async function openChannel() {
 function startPump(c) {
   if (c.pump !== null) return
   const seenPumpIds = new Set()
+  let msgCount = 0
   c.pump = (async () => {
     try {
       for (;;) {
@@ -229,6 +230,8 @@ function startPump(c) {
           break
         }
         const msg = decodeMessage(await c.layer.open(chunk))
+        msgCount += 1
+        if (msgCount <= 40) try { fetch('/ajar-report', { method: 'POST', body: 'pump msg #' + msgCount + ' id=' + msg.id + ' more=' + msg.more + ' bytes=' + chunk.length }) } catch {}
         // 诊断：每个 id 的第一条 msg 到没到（看那 5 个 head 帧是否到达 SW）
         if (!seenPumpIds.has(msg.id)) {
           seenPumpIds.add(msg.id)
