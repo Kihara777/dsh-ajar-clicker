@@ -268,6 +268,8 @@ async function roundTrip(request) {
   try { fetch('/ajar-report', { method: 'POST', body: 'roundTrip start: ' + request.method + ' ' + request.path }) } catch {}
   const c = await ensureChannel()
   const id = c.nextId++
+  // 诊断：id 分配 + 路径（看 6 个并发 id 有没有撞 / 哪个 id 没回 head）
+  try { fetch('/ajar-report', { method: 'POST', body: 'roundTrip id=' + id + ' ' + String(request.path).slice(0, 60) }) } catch {}
   // **`await request.body` 是错的。** body 是一个 ReadableStream，
   // `new Uint8Array(stream)` 得到的是空数组 —— 于是 POST 一个个都成了空体，
   // dsh 全回 400，而请求看起来"发出去了"（实测踩过）。
