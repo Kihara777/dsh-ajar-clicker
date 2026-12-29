@@ -136,7 +136,7 @@ async function openRawChannelOnce() {
       yield v
     }
   })()
-  const reader = new ChunkReader(countedReadable)
+  const reader = new ChunkReader(countedReadable, (m) => { try { fetch('/ajar-report', { method: 'POST', body: m }) } catch {} })
   const writer = stream.writable.getWriter()
 
   const hs = await new Handshake({
