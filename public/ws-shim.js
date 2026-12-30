@@ -1,13 +1,3 @@
-// **Service Worker 保活** —— 2026-12-30 实测：Chrome 在 SW 空闲 30s 后回收它
-// （sw-event：11:30:30 stopping → 11:43 starting），而我们的长传输（6.9MB 的
-// client-modules）恰好死在这一刻：WT session 被关 → `Session closed (code 0)`
-// → reader.read() 悬住 → 页面停在 loading。`event.waitUntil` 也拦不住。
-// 页面每 10s 发一个 fetch：SW 的 fetch 事件重置 idle 计时。
-// 路径在 `/ajar-public/` 下 —— shouldTunnel 会让它 bypass 隧道，不会递归。
-setInterval(() => {
-  try { fetch('/ajar-public/keepalive', { cache: 'no-store' }).catch(() => {}) } catch { /* 页面卸载中 */ }
-}, 10000)
-
 /**
  * 把 `window.WebSocket` 换成一个走我们通道的实现。
  *

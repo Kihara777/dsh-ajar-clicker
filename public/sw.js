@@ -90,7 +90,6 @@ const jar = createCookieJar()
 
 /** 一条已建立的通道。**整个 origin 共用一条** —— 那也是一条连接的全部意义。 */
 let channel = null
-let nextChannelNo = 0
 let opening = null
 
 /**
@@ -108,8 +107,6 @@ async function openRawChannel() {
       return await openRawChannelOnce()
     } catch (e) {
       lastError = e
-      // **诊断**：每一次重试的失败原因都报出去（看 4 次各挂在哪）
-      try { await fetch('/ajar-report', { method: 'POST', body: 'openRawChannel attempt ' + (attempt + 1) + '/4 failed: ' + (e && e.message ? e.message : String(e)) }) } catch {}
       if (attempt < 3) await new Promise((r) => setTimeout(r, 1000))
     }
   }
@@ -117,64 +114,19 @@ async function openRawChannel() {
 }
 
 async function openRawChannelOnce() {
-  const chn = ++nextChannelNo
-
-  // **换成 WebSocket（TCP）** —— 2026-12-30 实测：到 VPS 的 QUIC（WebTransport）
-  // 吞吐只有 ~1KB/s（每 ~2 个 RTT 才 1226B），而 TCP 是 4.25MB/s。
-  // 同源 wss:// 经 nginx 反代到 lodge 的 /api/ajar/connect/<hostId>。
-  const ws = new WebSocket(`wss://${self.location.host}${WT_PATH}`)
-  ws.binaryType = 'arraybuffer'
-  await new Promise((resolve, reject) => {
-    ws.addEventListener('open', () => resolve(), { once: true })
-    ws.addEventListener('error', () => reject(new Error('WS_OPEN_ERROR')), { once: true })
-  })
-
-  // 把 ws 的 message 变成异步可迭代（与原来的 iterateWebReadable 同形）。
-  const chunks = []
-  let wake = null
-  let wsClosed = false
-  let wsError = null
-  ws.addEventListener('message', (ev) => {
-    chunks.push(new Uint8Array(ev.data))
-    if (wake !== null) { const w = wake; wake = null; w() }
-  })
-  ws.addEventListener('close', () => { wsClosed = true; if (wake !== null) { const w = wake; wake = null; w() } })
-  ws.addEventListener('error', () => { wsError = new Error('WS_ERROR'); if (wake !== null) { const w = wake; wake = null; w() } })
-  const wsReadable = (async function* () {
-    for (;;) {
-      if (chunks.length > 0) { yield chunks.shift(); continue }
-      if (wsError !== null) throw wsError
-      if (wsClosed) return
-      await new Promise((r) => { wake = r })
-    }
-  })()
-
-  const countedReadable = (async function* () {
-    let total = 0
-    let n = 0
-    for await (const v of wsReadable) {
-      total += v.length
-      n += 1
-      if (n % 200 === 0) try { fetch('/ajar-report', { method: 'POST', body: 'ch' + chn + ' ws read ' + n + '块 total=' + total }) } catch {}
-      yield v
-    }
-  })()
-  let chunkLogN = 0
-  const reader = new ChunkReader(countedReadable, (m) => {
-    chunkLogN += 1
-    if (chunkLogN % 50 === 1) try { fetch('/ajar-report', { method: 'POST', body: 'ch' + chn + ' ' + m }) } catch {}
-  })
-  const writer = {
-    write: (chunk) => { ws.send(chunk); return Promise.resolve() },
-    close: () => ws.close(),
+  const options = {}
+  if (CERT_HASH !== null) {
+    // **自签证书的情况**：只认这一个指纹，别的一概不认
+    const raw = atob(CERT_HASH)
+    const hash = new Uint8Array(raw.length)
+    for (let i = 0; i < raw.length; i++) hash[i] = raw.charCodeAt(i)
+    options.serverCertificateHashes = [{ algorithm: 'sha-256', value: hash }]
   }
-  const wt = {
-    closed: new Promise((resolve, reject) => {
-      ws.addEventListener('close', (ev) => resolve({ code: ev.code, reason: ev.reason }), { once: true })
-      ws.addEventListener('error', () => reject(new Error('WS_ERROR')), { once: true })
-    }),
-    close: () => ws.close(),
-  }
+  const wt = new WebTransport(`${LODGE}${WT_PATH}`, options)
+  await wt.ready
+  const stream = await wt.createBidirectionalStream()
+  const reader = new ChunkReader(iterateWebReadable(stream.readable))
+  const writer = stream.writable.getWriter()
 
   const hs = await new Handshake({
     role: 'initiator',
@@ -184,11 +136,7 @@ async function openRawChannelOnce() {
 
   await writer.write(encodeChunk(await hs.write(new Uint8Array(0))))
   const second = await reader.readChunk()
-  if (second === null) {
-    // 诊断：哪一次、等了多久 —— 4 次重试里每次的结局都要能看见
-    try { await fetch('/ajar-report', { method: 'POST', body: 'openRawChannel: second === null (HANDSHAKE_TRUNCATED)' }) } catch {}
-    throw new Error('HANDSHAKE_TRUNCATED')
-  }
+  if (second === null) throw new Error('HANDSHAKE_TRUNCATED')
   await hs.read(second)
 
   return {
@@ -244,36 +192,19 @@ async function openChannel() {
   // **连接断了要立刻把 channel 清掉** —— 不能等 startPump 的 catch/finally：
   // 那之间有个空窗，ensureChannel 会返回这条死通道，roundTrip 的 write
   // 抛 `Connection lost` → 502（2026-12-25 实测）。
-  // **诊断**：谁关了这条 WT session（closed 的 error/reason）
-  wt.closed.then(
-    () => { if (channel === c) channel = null; try { fetch('/ajar-report', { method: 'POST', body: 'wt.closed: ok' }) } catch {} },
-    (e) => { if (channel === c) channel = null; try { fetch('/ajar-report', { method: 'POST', body: 'wt.closed error: ' + (e && e.message ? e.message : String(e)) }) } catch {} },
-  )
+  wt.closed.then(() => { if (channel === c) channel = null }).catch(() => { if (channel === c) channel = null })
   return c
 }
 
 /** **一条通道、多个并发请求** —— 靠 id 对上。 */
 function startPump(c) {
   if (c.pump !== null) return
-  const seenPumpIds = new Set()
-  let msgCount = 0
   c.pump = (async () => {
     try {
       for (;;) {
         const chunk = await c.reader.readChunk()
-        if (chunk === null) {
-          // 诊断：流断了（对端关 / idle）时谁先发现
-          try { await fetch('/ajar-report', { method: 'POST', body: 'pump ended: readChunk null' }) } catch {}
-          break
-        }
+        if (chunk === null) break
         const msg = decodeMessage(await c.layer.open(chunk))
-        msgCount += 1
-        if (msgCount <= 40) try { fetch('/ajar-report', { method: 'POST', body: 'pump msg #' + msgCount + ' id=' + msg.id + ' more=' + msg.more + ' bytes=' + chunk.length }) } catch {}
-        // 诊断：每个 id 的第一条 msg 到没到（看那 5 个 head 帧是否到达 SW）
-        if (!seenPumpIds.has(msg.id)) {
-          seenPumpIds.add(msg.id)
-          try { fetch('/ajar-report', { method: 'POST', body: 'pump first id=' + msg.id + ' more=' + msg.more + ' bytes=' + chunk.length }) } catch {}
-        }
         const slot = c.pending.get(msg.id)
         if (slot !== undefined) {
           slot.push(msg)
@@ -281,9 +212,7 @@ function startPump(c) {
           if (msg.more !== true) { c.pending.delete(msg.id); slot.close() }
         }
       }
-    } catch (e) {
-      // 诊断：读/解帧的错是什么
-      try { await fetch('/ajar-report', { method: 'POST', body: 'pump error: ' + (e && e.message ? e.message : String(e)) }) } catch {}
+    } catch {
       // 通道断了：把所有等着的都叫醒，**不要让它们挂到超时**
       for (const [, slot] of c.pending) slot.close()
       c.pending.clear()
@@ -319,12 +248,8 @@ async function ensureChannel() {
  * 所以这里返回的是一个 `ReadableStream`，不是 `{status, headers, body}`。
  */
 async function roundTrip(request) {
-  // 诊断：每条需求走 roundTrip 时都报一声（看 `/` 卡在哪）
-  try { fetch('/ajar-report', { method: 'POST', body: 'roundTrip start: ' + request.method + ' ' + request.path }) } catch {}
   const c = await ensureChannel()
   const id = c.nextId++
-  // 诊断：id 分配 + 路径（看 6 个并发 id 有没有撞 / 哪个 id 没回 head）
-  try { fetch('/ajar-report', { method: 'POST', body: 'roundTrip id=' + id + ' ' + String(request.path).slice(0, 60) }) } catch {}
   // **`await request.body` 是错的。** body 是一个 ReadableStream，
   // `new Uint8Array(stream)` 得到的是空数组 —— 于是 POST 一个个都成了空体，
   // dsh 全回 400，而请求看起来"发出去了"（实测踩过）。
@@ -374,8 +299,6 @@ async function roundTrip(request) {
     return queue.shift()
   })()
   const head = decodeHttpResponse(first.body)
-  // 诊断：头回来了没
-  try { fetch('/ajar-report', { method: 'POST', body: 'roundTrip head: ' + head.status + ' ' + request.path }) } catch {}
   // 回来的 cookie 存进罐子 —— 它不进浏览器
   jar.remember(head.headers['set-cookie'])
 
@@ -391,11 +314,7 @@ async function roundTrip(request) {
           await new Promise((r) => { wake = r })
         }
       },
-      cancel() {
-        // 诊断：谁取消（浏览器取消流时打一条）
-        try { fetch('/ajar-report', { method: 'POST', body: 'roundTrip cancel: ' + request.path }) } catch {}
-        c.pending.delete(id)
-      },
+      cancel() { c.pending.delete(id) },
     }),
   }
 }
@@ -599,14 +518,7 @@ self.addEventListener('fetch', (event) => {
   // 于是 `/ajar-report-anything` 静默绕过隧道。
   if (!shouldTunnel(url, self.location.origin)) return
 
-  // **诊断**：看每次走隧道的请求有没有到 SW（mode + path）——
-  // 2026-12-25：绑定成功 + 身份通过之后 `/` 一直没到，需要先分清是
-  // 「导航请求没被 SW 接住」还是「接住了但 roundTrip 卡住」。
-  try {
-    fetch('/ajar-report', { method: 'POST', body: 'sw fetch: ' + event.request.mode + ' ' + url.pathname })
-  } catch { /* 报不出去不影响 */ }
-
-  const work = (async () => {
+  event.respondWith((async () => {
     try {
       const res = await roundTrip({
         method: event.request.method,
@@ -634,8 +546,6 @@ self.addEventListener('fetch', (event) => {
       if (isHtml) {
         const buf = await new Response(res.body).arrayBuffer()
         const html = new TextDecoder().decode(buf)
-        // **诊断**：HTML 到了多少字节（对照 dsh 直接 curl 的 57243B）
-        try { fetch('/ajar-report', { method: 'POST', body: 'html len: ' + buf.byteLength + ' ' + res.status + ' ' + url.pathname }) } catch {}
         // **必须是最前面**：dsh 的脚本一旦执行，就已经拿到真的 WebSocket 了。
         // 这一步抽在 inject.js 里，判据在 test/inject.test.js —— 纯字符串，不需要浏览器。
         const patched = injectShim(html)
@@ -643,14 +553,7 @@ self.addEventListener('fetch', (event) => {
         return new Response(patched, { status: res.status, headers })
       }
 
-      // **非 HTML 也必须缓冲完再回** —— respondWith 的 promise 一旦 resolve，
-      // fetch 事件就算结束，Chrome 会在 30s idle 后回收 SW；而流还没泵完就被掐断。
-      // 2026-12-30 实测：6.9MB 的 client-modules 中途被掐 → Session closed (code 0)
-      // → 浏览器 reader.read() 悬住 → 页面停在 loading；sw-event 里能看到
-      // stopping/stopped 与 13s 后 starting。
-      const buf = await new Response(res.body).arrayBuffer()
-      headers.delete('content-length')
-      return new Response(buf, { status: res.status, headers })
+      return new Response(res.body, { status: res.status, headers })
     } catch (e) {
       // **失败要说清是通道的问题** —— 而不是伪装成一个 404
       try { await fetch('/ajar-report', { method: 'POST', body: 'sw 通道失败: ' + e.message }) } catch {}
@@ -659,9 +562,5 @@ self.addEventListener('fetch', (event) => {
         headers: { 'content-type': 'text/plain; charset=utf-8' },
       })
     }
-  })()
-  event.respondWith(work)
-  // **延长 SW 生命周期**：respondWith 的 promise 实测不够（Chrome 仍会在 30s 后回收），
-  // waitUntil 是规范里专门用来延长事件生命周期的口子。
-  event.waitUntil(work.then(() => undefined, () => undefined))
+  })())
 })
