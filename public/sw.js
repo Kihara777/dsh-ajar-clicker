@@ -132,13 +132,21 @@ async function openRawChannelOnce() {
   // 诊断：WebTransport readable 每读到一块都报（看 read() 卡在哪）
   const countedReadable = (async function* () {
     let total = 0
-    for await (const v of iterateWebReadable(stream.readable, (m) => { try { fetch('/ajar-report', { method: 'POST', body: 'ch' + chn + ' ' + m }) } catch {} })) {
+    let n = 0
+    // **不要每块都报**：每块 1226B 就发一条 report，实测把传输拖到 4.5KB/s（0.43s/块），
+    // 6.9MB 要 20 分钟，SW 必然被 idle 回收。改成每 200 块报一条汇总。
+    for await (const v of iterateWebReadable(stream.readable)) {
       total += v.length
-      try { fetch('/ajar-report', { method: 'POST', body: 'ch' + chn + ' wt read ' + v.length + ' total=' + total }) } catch {}
+      n += 1
+      if (n % 200 === 0) try { fetch('/ajar-report', { method: 'POST', body: 'ch' + chn + ' wt read ' + n + '块 total=' + total }) } catch {}
       yield v
     }
   })()
-  const reader = new ChunkReader(countedReadable, (m) => { try { fetch('/ajar-report', { method: 'POST', body: 'ch' + chn + ' ' + m }) } catch {} })
+  let chunkLogN = 0
+  const reader = new ChunkReader(countedReadable, (m) => {
+    chunkLogN += 1
+    if (chunkLogN % 50 === 1) try { fetch('/ajar-report', { method: 'POST', body: 'ch' + chn + ' ' + m }) } catch {}
+  })
   const writer = stream.writable.getWriter()
 
   const hs = await new Handshake({
@@ -571,7 +579,7 @@ self.addEventListener('fetch', (event) => {
     fetch('/ajar-report', { method: 'POST', body: 'sw fetch: ' + event.request.mode + ' ' + url.pathname })
   } catch { /* 报不出去不影响 */ }
 
-  event.respondWith((async () => {
+  const work = (async () => {
     try {
       const res = await roundTrip({
         method: event.request.method,
@@ -624,5 +632,9 @@ self.addEventListener('fetch', (event) => {
         headers: { 'content-type': 'text/plain; charset=utf-8' },
       })
     }
-  })())
+  })()
+  event.respondWith(work)
+  // **延长 SW 生命周期**：respondWith 的 promise 实测不够（Chrome 仍会在 30s 后回收），
+  // waitUntil 是规范里专门用来延长事件生命周期的口子。
+  event.waitUntil(work.then(() => undefined, () => undefined))
 })
