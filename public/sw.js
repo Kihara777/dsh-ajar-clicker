@@ -118,27 +118,44 @@ async function openRawChannel() {
 
 async function openRawChannelOnce() {
   const chn = ++nextChannelNo
-  const options = {}
-  if (CERT_HASH !== null) {
-    // **自签证书的情况**：只认这一个指纹，别的一概不认
-    const raw = atob(CERT_HASH)
-    const hash = new Uint8Array(raw.length)
-    for (let i = 0; i < raw.length; i++) hash[i] = raw.charCodeAt(i)
-    options.serverCertificateHashes = [{ algorithm: 'sha-256', value: hash }]
-  }
-  const wt = new WebTransport(`${LODGE}${WT_PATH}`, options)
-  await wt.ready
-  const stream = await wt.createBidirectionalStream()
-  // 诊断：WebTransport readable 每读到一块都报（看 read() 卡在哪）
+
+  // **换成 WebSocket（TCP）** —— 2026-12-30 实测：到 VPS 的 QUIC（WebTransport）
+  // 吞吐只有 ~1KB/s（每 ~2 个 RTT 才 1226B），而 TCP 是 4.25MB/s。
+  // 同源 wss:// 经 nginx 反代到 lodge 的 /api/ajar/connect/<hostId>。
+  const ws = new WebSocket(`wss://${self.location.host}${WT_PATH}`)
+  ws.binaryType = 'arraybuffer'
+  await new Promise((resolve, reject) => {
+    ws.addEventListener('open', () => resolve(), { once: true })
+    ws.addEventListener('error', () => reject(new Error('WS_OPEN_ERROR')), { once: true })
+  })
+
+  // 把 ws 的 message 变成异步可迭代（与原来的 iterateWebReadable 同形）。
+  const chunks = []
+  let wake = null
+  let wsClosed = false
+  let wsError = null
+  ws.addEventListener('message', (ev) => {
+    chunks.push(new Uint8Array(ev.data))
+    if (wake !== null) { const w = wake; wake = null; w() }
+  })
+  ws.addEventListener('close', () => { wsClosed = true; if (wake !== null) { const w = wake; wake = null; w() } })
+  ws.addEventListener('error', () => { wsError = new Error('WS_ERROR'); if (wake !== null) { const w = wake; wake = null; w() } })
+  const wsReadable = (async function* () {
+    for (;;) {
+      if (chunks.length > 0) { yield chunks.shift(); continue }
+      if (wsError !== null) throw wsError
+      if (wsClosed) return
+      await new Promise((r) => { wake = r })
+    }
+  })()
+
   const countedReadable = (async function* () {
     let total = 0
     let n = 0
-    // **不要每块都报**：每块 1226B 就发一条 report，实测把传输拖到 4.5KB/s（0.43s/块），
-    // 6.9MB 要 20 分钟，SW 必然被 idle 回收。改成每 200 块报一条汇总。
-    for await (const v of iterateWebReadable(stream.readable)) {
+    for await (const v of wsReadable) {
       total += v.length
       n += 1
-      if (n % 200 === 0) try { fetch('/ajar-report', { method: 'POST', body: 'ch' + chn + ' wt read ' + n + '块 total=' + total }) } catch {}
+      if (n % 200 === 0) try { fetch('/ajar-report', { method: 'POST', body: 'ch' + chn + ' ws read ' + n + '块 total=' + total }) } catch {}
       yield v
     }
   })()
@@ -147,7 +164,17 @@ async function openRawChannelOnce() {
     chunkLogN += 1
     if (chunkLogN % 50 === 1) try { fetch('/ajar-report', { method: 'POST', body: 'ch' + chn + ' ' + m }) } catch {}
   })
-  const writer = stream.writable.getWriter()
+  const writer = {
+    write: (chunk) => { ws.send(chunk); return Promise.resolve() },
+    close: () => ws.close(),
+  }
+  const wt = {
+    closed: new Promise((resolve, reject) => {
+      ws.addEventListener('close', (ev) => resolve({ code: ev.code, reason: ev.reason }), { once: true })
+      ws.addEventListener('error', () => reject(new Error('WS_ERROR')), { once: true })
+    }),
+    close: () => ws.close(),
+  }
 
   const hs = await new Handshake({
     role: 'initiator',
