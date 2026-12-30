@@ -608,7 +608,14 @@ self.addEventListener('fetch', (event) => {
         return new Response(patched, { status: res.status, headers })
       }
 
-      return new Response(res.body, { status: res.status, headers })
+      // **非 HTML 也必须缓冲完再回** —— respondWith 的 promise 一旦 resolve，
+      // fetch 事件就算结束，Chrome 会在 30s idle 后回收 SW；而流还没泵完就被掐断。
+      // 2026-12-30 实测：6.9MB 的 client-modules 中途被掐 → Session closed (code 0)
+      // → 浏览器 reader.read() 悬住 → 页面停在 loading；sw-event 里能看到
+      // stopping/stopped 与 13s 后 starting。
+      const buf = await new Response(res.body).arrayBuffer()
+      headers.delete('content-length')
+      return new Response(buf, { status: res.status, headers })
     } catch (e) {
       // **失败要说清是通道的问题** —— 而不是伪装成一个 404
       try { await fetch('/ajar-report', { method: 'POST', body: 'sw 通道失败: ' + e.message }) } catch {}
